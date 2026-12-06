@@ -1,0 +1,45 @@
+syntax = "proto3";
+
+package connect;
+
+option go_package = "github.com/swii-sh/swii.sh-proto/pb";
+
+message UserCertRequest {
+  string realm = 1;
+  string key = 2;
+  string principals = 3;
+}
+
+message ConnectRequest {
+  UserCertRequest cert_req = 1;
+  string scheme = 2;
+  bool authorize = 3;
+  string username = 4;
+  string remote = 5;
+  string local = 6;
+  string oidc_issuer = 7;
+  string oidc_client_id = 8;
+  string oidc_client_secret = 9;
+  string oidc_scopes = 10;
+}
+
+message StreamAuthorizationProof {
+  string session_id = 1;
+  int64 expires_at = 2;
+  string target_portal = 3;
+  ClientIdentity client = 4;
+  repeated HopSignature hops = 5;
+}
+
+message ClientIdentity {
+  string user_id = 1;
+  string realm = 2;
+  map<string, string> claims = 3;
+}
+
+message HopSignature {
+  string node_id = 1;
+  bytes signature = 2;
+  string key_type = 3;
+  bytes cert = 4;
+}

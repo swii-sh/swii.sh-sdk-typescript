@@ -1,0 +1,53 @@
+{
+  "name": "@swiish/sdk",
+  "version": "1.0.0",
+  "description": "swiish Zero-Trust Network Access Client SDK for TypeScript/Node.js",
+  "license": "MIT",
+  "homepage": "https://swii.sh",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/swii-sh/swii.sh-sdk-typescript.git"
+  },
+  "keywords": [
+    "swiish",
+    "ztna",
+    "zero-trust",
+    "quic",
+    "tunnel",
+    "ingress",
+    "oidc"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "proto",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "scripts": {
+    "prebuild": "node scripts/sync-proto.mjs",
+    "prepack": "npm run build",
+    "build": "tsc",
+    "test": "npm run build && node --test dist/tests/test_sdk.test.js"
+  },
+  "dependencies": {
+    "@matrixai/quic": "^2.0.9",
+    "@msgpack/msgpack": "^2.1.8",
+    "@peculiar/webcrypto": "^1.4.3",
+    "protobufjs": "^7.2.5"
+  },
+  "devDependencies": {
+    "@types/node": "^20.5.7",
+    "typescript": "^5.1.6"
+  }
+}

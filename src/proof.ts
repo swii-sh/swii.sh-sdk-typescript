@@ -1,0 +1,283 @@
+import * as crypto from 'crypto';
+import * as path from 'path';
+import * as fs from 'fs';
+import protobuf from 'protobufjs';
+
+// Resolve proto path dynamically
+import { fileURLToPath } from 'url';
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+const isDebug = () => process.env.SWIISH_DEBUG === '1';
+
+export interface ClientIdentity {
+  userId: string;
+  realm: string;
+  claims: Record<string, string>;
+}
+
+export interface HopSignature {
+  nodeId: string;
+  signature: Uint8Array;
+  keyType: string;
+  cert?: Uint8Array;
+}
+
+export interface StreamAuthorizationProof {
+  sessionId: string;
+  expiresAt: number;
+  targetPortal: string;
+  client?: ClientIdentity;
+  hops: HopSignature[];
+}
+
+export function normalizeProof(raw: any): StreamAuthorizationProof {
+  const expRaw = raw?.expiresAt !== undefined ? raw.expiresAt : raw?.expires_at;
+  const expiresAt = expRaw ? Number(typeof expRaw === 'object' && expRaw.toString ? expRaw.toString() : expRaw) : 0;
+
+  let client: ClientIdentity | undefined;
+  if (raw?.client) {
+    client = {
+      userId: String(raw.client.userId ?? raw.client.user_id ?? ''),
+      realm: String(raw.client.realm ?? ''),
+      claims: raw.client.claims ? { ...raw.client.claims } : {},
+    };
+  }
+
+  const hops: HopSignature[] = Array.isArray(raw?.hops)
+    ? raw.hops.map((h: any) => ({
+        nodeId: String(h?.nodeId ?? h?.node_id ?? ''),
+        signature: h?.signature ? Uint8Array.from(h.signature) : new Uint8Array(0),
+        keyType: String(h?.keyType ?? h?.key_type ?? ''),
+        cert: h?.cert ? Uint8Array.from(h.cert) : undefined,
+      }))
+    : [];
+
+  return {
+    sessionId: String(raw?.sessionId ?? raw?.session_id ?? ''),
+    expiresAt,
+    targetPortal: String(raw?.targetPortal ?? raw?.target_portal ?? ''),
+    client,
+    hops,
+  };
+}
+
+let root: protobuf.Root | null = null;
+let proofType: protobuf.Type | null = null;
+
+export async function getProofType(protoDir?: string): Promise<protobuf.Type> {
+  if (proofType) return proofType;
+
+  const candidates = [
+    protoDir,
+    process.env.SWIISH_PROTO_DIR,
+    path.join(__dirname, '../proto'),
+    path.join(__dirname, '../../../proto'),
+    path.join(__dirname, '../../proto'),
+    path.join(process.cwd(), 'proto'),
+  ].filter((d): d is string => Boolean(d));
+
+  const resolvedDir = candidates.find(
+    (dir) => fs.existsSync(path.join(dir, 'connect.proto')) && fs.existsSync(path.join(dir, 'edge.proto'))
+  );
+
+  if (!resolvedDir) {
+    throw new Error(
+      `Could not locate swiish proto directory (searched: ${candidates.join(', ')}). Pass protoDir or set SWIISH_PROTO_DIR.`
+    );
+  }
+
+  root = new protobuf.Root();
+  await root.load(path.join(resolvedDir, 'connect.proto'));
+  await root.load(path.join(resolvedDir, 'edge.proto'));
+
+  proofType = root.lookupType('connect.StreamAuthorizationProof');
+  return proofType;
+}
+
+export function getSignableBytes(proof: any, nodeId: string): Buffer {
+  if (isDebug()) {
+    console.log(
+      '=== getSignableBytes Input proof ===',
+      JSON.stringify(proof, (k, v) => (v instanceof Uint8Array || Buffer.isBuffer(v) ? Buffer.from(v).toString('hex') : v), 2)
+    );
+    console.log(
+      'getSignableBytes fields: sessionId:',
+      proof.sessionId,
+      'session_id:',
+      proof.session_id,
+      'expiresAt:',
+      proof.expiresAt,
+      'expires_at:',
+      proof.expires_at,
+      'targetPortal:',
+      proof.targetPortal,
+      'target_portal:',
+      proof.target_portal
+    );
+  }
+
+  const hash = crypto.createHash('sha256');
+
+  const sessionId = proof.sessionId !== undefined ? proof.sessionId : proof.session_id;
+  hash.update(Buffer.from(sessionId || '', 'utf-8'));
+
+  const expiresAt = proof.expiresAt !== undefined ? proof.expiresAt : proof.expires_at;
+  const expBuf = Buffer.alloc(8);
+  // expiresAt might be a Long object or a string or a number
+  let expVal = BigInt(0);
+  if (expiresAt) {
+    if (typeof expiresAt === 'object' && expiresAt.toString) {
+      expVal = BigInt(expiresAt.toString());
+    } else {
+      expVal = BigInt(expiresAt);
+    }
+  }
+  expBuf.writeBigUInt64BE(expVal, 0);
+  hash.update(expBuf);
+
+  const targetPortal = proof.targetPortal !== undefined ? proof.targetPortal : proof.target_portal;
+  hash.update(Buffer.from(targetPortal || '', 'utf-8'));
+
+  const client = proof.client;
+  if (client) {
+    const userId = client.userId !== undefined ? client.userId : client.user_id;
+    hash.update(Buffer.from(userId || '', 'utf-8'));
+    hash.update(Buffer.from(client.realm || '', 'utf-8'));
+
+    const claims = client.claims;
+    if (claims) {
+      const keys = Object.keys(claims).sort();
+      for (const k of keys) {
+        hash.update(Buffer.from(k, 'utf-8'));
+        hash.update(Buffer.from(claims[k] || '', 'utf-8'));
+      }
+    }
+  }
+
+  hash.update(Buffer.from(nodeId, 'utf-8'));
+
+  const hops = proof.hops;
+  if (hops) {
+    for (const hop of hops) {
+      const hopNodeId = hop.nodeId !== undefined ? hop.nodeId : hop.node_id;
+      hash.update(Buffer.from(hopNodeId || '', 'utf-8'));
+      hash.update(Buffer.from(hop.signature));
+    }
+  }
+
+  const digest = hash.digest();
+  if (isDebug()) {
+    console.log('getSignableBytes NodeId:', nodeId, 'Digest:', digest.toString('hex'));
+  }
+  return digest;
+}
+
+export function verifyProofHMAC(proof: any, token: Buffer, proofTypeObj: protobuf.Type): boolean {
+  if (isDebug()) console.log('=== verifyProofHMAC ===');
+  const hops = proof?.hops;
+  if (!hops || hops.length === 0) return false;
+
+  for (let i = 0; i < hops.length; i++) {
+    const hop = hops[i];
+    const keyType = hop.keyType !== undefined ? hop.keyType : hop.key_type;
+    const hopNodeId = hop.nodeId !== undefined ? hop.nodeId : hop.node_id;
+    if (isDebug()) console.log(`Hop ${i}: nodeId=${hopNodeId}, keyType=${keyType}`);
+
+    if (keyType !== 'hmac-sha256') {
+      if (isDebug()) console.log(`Hop ${i} keyType mismatch: expected hmac-sha256, got ${keyType}`);
+      return false;
+    }
+
+    const subProof = proofTypeObj.toObject(proofTypeObj.create(proof));
+    subProof.hops = (subProof.hops || []).slice(0, i);
+
+    const signable = getSignableBytes(subProof, hopNodeId);
+    const expected = crypto.createHmac('sha256', token).update(signable).digest();
+    const actual = Buffer.from(hop.signature || []);
+
+    if (isDebug()) {
+      console.log(`Hop ${i} signature verification:
+  actual:   ${actual.toString('hex')}
+  expected: ${expected.toString('hex')}`);
+    }
+
+    if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) {
+      if (isDebug()) console.log(`Hop ${i} signature verification FAILED`);
+      return false;
+    }
+    if (isDebug()) console.log(`Hop ${i} signature verification PASSED`);
+  }
+  return true;
+}
+
+export function verifyProofAsymmetric(
+  proof: any,
+  caCerts: crypto.X509Certificate[],
+  proofTypeObj: protobuf.Type
+): boolean {
+  if (!proof.hops || proof.hops.length === 0) return false;
+  if (!caCerts || caCerts.length === 0) return false;
+
+  const nowMs = Date.now();
+
+  for (let i = 0; i < proof.hops.length; i++) {
+    const hop = proof.hops[i];
+    if (!hop.cert) {
+      return false;
+    }
+
+    try {
+      const cert = new crypto.X509Certificate(Buffer.from(hop.cert));
+      const notBefore = Date.parse(cert.validFrom);
+      const notAfter = Date.parse(cert.validTo);
+      if (Number.isNaN(notBefore) || Number.isNaN(notAfter) || nowMs < notBefore || nowMs > notAfter) {
+        return false;
+      }
+
+      const hopNodeId = hop.nodeId !== undefined ? hop.nodeId : hop.node_id;
+      const cnPart = cert.subject
+        .split(/[\r\n,]+/)
+        .map((part) => part.trim())
+        .find((part) => part.startsWith('CN='));
+      if (!cnPart || cnPart.slice(3) !== hopNodeId) {
+        return false;
+      }
+
+      let verifiedCA = false;
+      for (const ca of caCerts) {
+        const caNotBefore = Date.parse(ca.validFrom);
+        const caNotAfter = Date.parse(ca.validTo);
+        if (nowMs >= caNotBefore && nowMs <= caNotAfter && cert.verify(ca.publicKey)) {
+          verifiedCA = true;
+          break;
+        }
+      }
+      if (!verifiedCA) {
+        return false;
+      }
+
+      const subProof = proofTypeObj.toObject(proofTypeObj.create(proof));
+      subProof.hops = subProof.hops.slice(0, i);
+
+      const signable = getSignableBytes(subProof, hopNodeId);
+      const keyType = hop.keyType !== undefined ? hop.keyType : hop.key_type;
+      const isEd25519 = keyType === 'ed25519' || cert.publicKey.asymmetricKeyType === 'ed25519';
+
+      const verified = isEd25519
+        ? crypto.verify(
+            null,
+            crypto.createHash('sha256').update(signable).digest(),
+            cert.publicKey,
+            Buffer.from(hop.signature)
+          )
+        : crypto.verify('sha256', signable, cert.publicKey, Buffer.from(hop.signature));
+
+      if (!verified) {
+        return false;
+      }
+    } catch (err) {
+      return false;
+    }
+  }
+  return true;
+}

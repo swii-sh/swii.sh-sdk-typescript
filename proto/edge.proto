@@ -1,0 +1,62 @@
+syntax = "proto3";
+
+package edge;
+
+option go_package = "github.com/swii-sh/swii.sh-proto/pb";
+
+message Message {
+  oneof Action {
+    Sub sub = 1;
+    Hello hello = 2;
+    Deadvertise deadvertise = 4;
+  }
+}
+
+message Sub {
+  string name = 1;
+  string scheme = 2;
+  // addr is the local TCP dial address for this resource (e.g. "localhost:8080").
+  // When set, the gateway writes a portal-name header onto each data stream and
+  // the edge dials addr directly (direct-dial mode).
+  // When empty, the stream is handled by the relay path (ServeAll).
+  string addr = 3;
+  map<string, string> meta = 4;
+  OIDCConfig oidc = 5;
+  TLSConfig tls = 6;
+}
+
+message TLSConfig {
+  bool enabled = 1;
+  string sni = 2;
+}
+
+message OIDCConfig {
+  string issuer = 1;
+  string client_id = 2;
+  string client_secret = 3;
+  repeated string scopes = 4;
+  string redirect_url = 5;
+}
+
+// Deadvertise signals that previously-subscribed resources are gone.
+message Deadvertise {
+  // ids are "scheme://name" identifiers matching prior Sub messages.
+  repeated string ids = 1;
+}
+
+message Hello {
+  // network_id scopes this node to a named overlay network.
+  string network_id = 1;
+  oneof Auth {
+    Certificate cert = 2;
+    Token token = 3;
+  }
+}
+
+message Certificate {
+  bytes Raw = 1;
+}
+
+message Token {
+  string value = 1;
+}

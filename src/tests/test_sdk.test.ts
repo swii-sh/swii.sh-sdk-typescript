@@ -1,0 +1,303 @@
+import test from 'node:test';
+import assert from 'node:assert';
+import { spawn } from 'node:child_process';
+import { existsSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
+import { createServer } from 'node:http';
+import { connect } from 'node:net';
+import { generateKeyPairSync, X509Certificate } from 'node:crypto';
+// NOTE: Node's native crypto module cannot easily generate X.509 certs without using forge or exec'ing openssl.
+// But we can exec openssl to generate the cert for the test.
+import { execSync } from 'node:child_process';
+import { SwiishServer } from '../index.js';
+
+function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const port = (srv.address() as any).port;
+      srv.close((err) => {
+        if (err) reject(err);
+        else resolve(port);
+      });
+    });
+  });
+}
+
+function generateSelfSignedCert(dir: string): { certPath: string; keyPath: string } {
+  const certPath = join(dir, 'cert.pem');
+  const keyPath = join(dir, 'key.pem');
+  execSync(
+    `openssl req -x509 -newkey rsa:2048 -keyout ${keyPath} -out ${certPath} -days 1 -nodes -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost"`
+  );
+  return { certPath, keyPath };
+}
+
+async function runTypeScriptSDKTest(
+  portalConfig: { name: string; tls?: { enabled?: boolean; sni?: string } },
+  hostHeader: string,
+  expectedBody: string,
+  allowedDomains: string[] = [],
+) {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'swiish-test-'));
+
+  const quicPort = await getFreePort();
+  const httpPort = await getFreePort();
+
+  const { certPath, keyPath } = generateSelfSignedCert(tmpDir);
+  const configPath = join(tmpDir, 'swiish.yaml');
+
+  const allowedYaml = allowedDomains.length
+    ? `  allowed_domains:\n${allowedDomains.map(d => `    - "${d}"`).join('\n')}\n`
+    : '';
+
+  const configContent = `
+log:
+  level: "debug"
+network:
+  id: "test-net"
+gateway:
+  listen: "127.0.0.1:${quicPort}"
+  domain: "localhost"
+${allowedYaml}  protocols:
+    http:
+      enabled: true
+      port: ${httpPort}
+auth:
+  strategy: "token"
+  token: "my-secret-token"
+  cert: "${certPath}"
+  key: "${keyPath}"
+`;
+  writeFileSync(configPath, configContent);
+
+  const binaryPath = resolveSwiishBinary();
+  if (!binaryPath) {
+    throw new Error('swiish gateway binary not found; set SWIISH_BIN to run E2E tests');
+  }
+
+  const proc = spawn(binaryPath, [], {
+    env: { ...process.env, SWIISH_CONFIG: configPath },
+    stdio: 'pipe'
+  });
+
+  proc.stdout.on('data', d => console.log('GATEWAY: ' + d.toString()));
+  proc.stderr.on('data', d => console.error('GATEWAY ERR: ' + d.toString()));
+
+  let swiishServer: SwiishServer | undefined;
+  let httpServer: ReturnType<typeof createServer> | undefined;
+
+  try {
+    // Wait for gateway to start
+    const startDeadline = Date.now() + 10_000;
+    while (true) {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const socket = connect(httpPort, '127.0.0.1', () => {
+            socket.destroy();
+            resolve();
+          });
+          socket.on('error', reject);
+        });
+        break;
+      } catch (e) {
+        if (Date.now() > startDeadline) throw e;
+        await new Promise(r => setTimeout(r, 30));
+      }
+    }
+
+    let resolveReq!: () => void;
+    const reqReceived = new Promise<void>((resolve) => {
+      resolveReq = resolve;
+    });
+
+    httpServer = createServer((req, res) => {
+      assert.strictEqual(req.url, '/');
+      res.writeHead(200, { 'Content-Length': String(Buffer.byteLength(expectedBody)), 'Connection': 'close' });
+      res.end(expectedBody);
+      resolveReq();
+    });
+
+    // Without a trusted CA or explicit insecureSkipVerify, a self-signed gateway must be rejected.
+    const untrusted = new SwiishServer(httpServer, {
+      gatewayAddr: `127.0.0.1:${quicPort}`,
+      serverName: 'localhost',
+      networkId: 'test-net',
+      authToken: 'my-secret-token',
+      scheme: 'http',
+      name: portalConfig.name,
+    });
+    await assert.rejects(
+      () =>
+        new Promise<void>((resolve, reject) => {
+          untrusted.once('error', reject);
+          untrusted.listen(() => resolve());
+        }),
+      'expected untrusted self-signed gateway to be rejected by default'
+    );
+    await new Promise<void>((resolve) => untrusted.close(() => resolve()));
+
+    swiishServer = new SwiishServer(httpServer, {
+      gatewayAddr: `127.0.0.1:${quicPort}`,
+      serverName: 'localhost',
+      networkId: 'test-net',
+      authToken: 'my-secret-token',
+      scheme: 'http',
+      name: portalConfig.name,
+      tls: portalConfig.tls,
+      ca: certPath,
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      swiishServer!.once('error', reject);
+      swiishServer!.listen(() => resolve());
+    });
+
+    // Poll gateway HTTP port until portal is subscribed and responds
+    const pollDeadline = Date.now() + 10_000;
+    while (true) {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const client = connect({ port: httpPort, host: '127.0.0.1' }, () => {
+            client.write(`GET / HTTP/1.1\r\nHost: ${hostHeader}\r\nConnection: close\r\n\r\n`);
+          });
+
+          const timeout = setTimeout(() => {
+            client.destroy();
+            reject(new Error('timeout'));
+          }, 200);
+
+          let data = '';
+          client.on('data', (chunk) => {
+            data += chunk.toString();
+            if (data.includes(expectedBody)) {
+              clearTimeout(timeout);
+              client.destroy();
+              resolve();
+            }
+          });
+
+          client.on('end', () => {
+            clearTimeout(timeout);
+            reject(new Error('Proxy response not ready'));
+          });
+
+          client.on('error', (err) => {
+            clearTimeout(timeout);
+            reject(err);
+          });
+        });
+        break;
+      } catch (e) {
+        if (Date.now() > pollDeadline) throw e;
+        await new Promise(r => setTimeout(r, 30));
+      }
+    }
+
+    await reqReceived;
+  } finally {
+    if (swiishServer) {
+      await new Promise<void>((resolve) => swiishServer!.close(() => resolve()));
+    }
+    if (httpServer) {
+      await new Promise<void>((resolve) => httpServer!.close(() => resolve()));
+    }
+    if (!proc.killed) {
+      proc.kill();
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          try { proc.kill('SIGKILL'); } catch {}
+          resolve();
+        }, 1000);
+        proc.once('exit', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+function resolveSwiishBinary(): string | undefined {
+  const candidates = [
+    process.env.SWIISH_BIN,
+    join(__dirname, '../../../swiish/build/swiish'),
+    join(__dirname, '../../../../build/swiish'),
+    join(__dirname, '../../../../cmd/swiish/swiish'),
+  ].filter(Boolean) as string[];
+  return candidates.find(p => existsSync(p));
+}
+
+const hasSwiishBinary = Boolean(resolveSwiishBinary());
+
+test('TypeScript SDK End-to-End Test', { skip: !hasSwiishBinary && 'SWIISH_BIN not set' }, async () => {
+  await runTypeScriptSDKTest(
+    { name: 'ts-service.overlay' },
+    'ts-service.overlay',
+    'Hello from Node!',
+  );
+});
+
+test('TypeScript SDK Custom SNI Test', { skip: !hasSwiishBinary && 'SWIISH_BIN not set' }, async () => {
+  await runTypeScriptSDKTest(
+    { name: 'ts-internal', tls: { enabled: true, sni: 'ts-custom.example.test' } },
+    'ts-custom.example.test',
+    'Hello from Node custom SNI!',
+    ['*.example.test'],
+  );
+});
+
+test('getRequestProof, getRequestIdentity, identityMiddleware, and normalizeProof', async () => {
+  const { getRequestProof, getRequestIdentity, identityMiddleware } = await import('../index.js');
+  const { normalizeProof } = await import('../proof.js');
+
+  const proof = normalizeProof({
+    session_id: 'sess-1',
+    expires_at: 42,
+    target_portal: 'http://my-app',
+    client: {
+      user_id: 'alice',
+      realm: 'acme',
+      claims: {
+        email: 'alice@example.com',
+        preferred_username: 'alice_w',
+        name: 'Alice Wonder',
+        roles: 'admin, editor',
+      },
+    },
+    hops: [{ node_id: 'gw', signature: [1, 2, 3], key_type: 'hmac' }],
+  });
+  assert.strictEqual(proof.sessionId, 'sess-1');
+  assert.strictEqual(proof.expiresAt, 42);
+  assert.strictEqual(proof.targetPortal, 'http://my-app');
+  assert.strictEqual(proof.client?.userId, 'alice');
+  assert.strictEqual(proof.client?.claims.email, 'alice@example.com');
+  assert.strictEqual(proof.hops[0].nodeId, 'gw');
+
+  assert.strictEqual(getRequestProof({ proof }), proof);
+  assert.strictEqual(getRequestProof({ socket: { proof } }), proof);
+  assert.strictEqual(getRequestProof({}), undefined);
+  assert.strictEqual(getRequestProof(undefined), undefined);
+
+  const identity = getRequestIdentity({ socket: { proof } });
+  assert.ok(identity);
+  assert.strictEqual(identity.userId, 'alice');
+  assert.strictEqual(identity.email, 'alice@example.com');
+  assert.strictEqual(identity.username, 'alice_w');
+  assert.strictEqual(identity.name, 'Alice Wonder');
+  assert.deepStrictEqual(identity.roles, ['admin', 'editor']);
+
+  const mw = identityMiddleware();
+  const fakeReq: any = { socket: { proof } };
+  let nextCalled = false;
+  mw(fakeReq, {}, () => { nextCalled = true; });
+  assert.strictEqual(nextCalled, true);
+  assert.strictEqual(fakeReq.swiish.email, 'alice@example.com');
+  assert.strictEqual(fakeReq.user.userId, 'alice');
+});
