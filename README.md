@@ -26,7 +26,7 @@ await startServer((req, res) => {
     res.end(`hello ${req.user?.email ?? 'world'}\n`);
   });
 }, {
-  gatewayAddr: 'swii.sh:5858',
+  gatewayAddr: 'edge.swii.sh:5858',
   networkId: 'my-network',
   authToken: process.env.SWIISH_AUTH_TOKEN, // shared token or swt1. capability token
   name: 'my-app',                           // → https://my-app.swii.sh
