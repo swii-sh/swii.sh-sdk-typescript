@@ -27,22 +27,27 @@ await startServer((req, res) => {
   });
 }, {
   gatewayAddr: 'edge.swii.sh:5858',
-  networkId: 'my-network',
-  authToken: process.env.SWIISH_AUTH_TOKEN, // shared token or swt1. capability token
-  name: 'my-app',                           // → https://my-app.swii.sh
+  org: 'acme',                              // → https://my-app.acme.swii.sh
+  authToken: process.env.SWIISH_AUTH_TOKEN, // org-bound swt1. capability token
+  name: 'my-app',
 });
 ```
 
 You can pass an Express `app`, a `(req, res)` handler, or an `http.Server` to `startServer` or `new SwiishServer(...)`. `getRequestIdentity(req)` and `getRequestProof(req)` are also available directly.
 
-## Your own domain (automatic ACME certificate)
+## Multitenant Organizations & Custom Domains
 
-Point a `CNAME` for your domain at the gateway domain, then request TLS for the portal. The gateway obtains and renews the certificate (the domain must be in the gateway's `allowed_domains`):
+Every organization runs in an isolated runtime with encrypted DNS TXT state (`_swiish.<org>.swii.sh`) and org-namespaced TLS certificates:
+
+- **Platform portals**: `https://<name>.<org>.swii.sh` via `org` / `SWIISH_ORG`
+- **Custom-domain portals**: `https://<name>.<domain>` (without the org slug) — verify ownership with `_swiish.<domain>` TXT and choose any of 5 TLS modes (`managed_acme`, `custom_acme`, `byoc`, `ssm`, or zero-knowledge `passthrough`):
 
 ```typescript
 await startServer(app, {
+  org: 'acme',
+  domain: 'acme.com', // derives SNI "my-app.acme.com" (no org slug)
   name: 'my-app',
-  tls: { enabled: true, sni: 'app.example.com' },
+  tls: { enabled: true },
 });
 ```
 
@@ -50,6 +55,7 @@ await startServer(app, {
 
 ```typescript
 await startServer(app, {
+  org: 'acme',
   name: 'my-app',
   oidc: { issuer: 'https://authpole.swii.sh/organizations/acme', clientId: 'my-app' },
 });
@@ -64,15 +70,17 @@ The gateway TLS certificate is verified by default (using `ca` if supplied, othe
 | Option | Env fallback | Description |
 |---|---|---|
 | `gatewayAddr` | `SWIISH_GATEWAY` | Gateway QUIC address (required) |
-| `networkId` | `SWIISH_NETWORK_ID` | Overlay network / realm (required) |
-| `authToken` | `SWIISH_AUTH_TOKEN` | Shared token or `swt1.` capability token |
+| `org` | `SWIISH_ORG` | Organization slug (e.g. `acme` for `<name>.acme.swii.sh`; fallback for `networkId`) |
+| `domain` | `SWIISH_DOMAIN` | Verified org custom domain (derives `<name>.<domain>` SNI without org slug) |
+| `networkId` | `SWIISH_NETWORK_ID` | Overlay network / realm (defaults to `org` when unset) |
+| `authToken` | `SWIISH_AUTH_TOKEN` | Shared token or org-bound `swt1.` capability token |
 | `scheme` | `SWIISH_SCHEME` | Portal scheme, default `http` |
 | `name` | `SWIISH_PORTAL_NAME` | Portal name (`my-app` or FQDN) |
 | `ca` | `SWIISH_AUTH_CA` | CA PEM file path (or inline PEM) for gateway TLS and asymmetric proofs |
 | `serverName` | `SWIISH_SERVER_NAME` | Override gateway TLS server name |
 | `insecureSkipVerify` | `SWIISH_INSECURE_SKIP_VERIFY` | Skip gateway TLS certificate verification (local dev only) |
 | `tls.enabled` | `SWIISH_PORTAL_TLS_ENABLED` | Request an ACME certificate |
-| `tls.sni` | `SWIISH_PORTAL_SNI` | Custom public hostname |
+| `tls.sni` | `SWIISH_PORTAL_SNI` | Explicit custom public hostname (overrides `domain`) |
 | `oidc` | – | `{ issuer, clientId, clientSecret?, scopes?, redirectUrl?, idp? }` |
 
 Other environment variables:
