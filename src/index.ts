@@ -169,6 +169,8 @@ function parseEnvBool(raw?: string): boolean {
 
 export interface SwiishServerConfig {
   gatewayAddr?: string;
+  org?: string;
+  domain?: string;
   networkId?: string;
   authToken?: string;
   scheme?: string;
@@ -178,6 +180,14 @@ export interface SwiishServerConfig {
   tls?: PortalTLSConfig;
   oidc?: PortalOIDCConfig;
   insecureSkipVerify?: boolean;
+}
+
+function resolveDomainSni(name: string, domain: string): string {
+  const dom = domain.trim().toLowerCase().replace(/^\.+/, '');
+  const pName = name.trim();
+  if (!dom || !pName) return '';
+  if (pName.toLowerCase().endsWith(`.${dom}`)) return pName;
+  return `${pName}.${dom}`;
 }
 
 export interface RequestIdentity {
@@ -215,6 +225,8 @@ function loadCaPemAndCerts(caInput?: string): { pem?: string; certs?: crypto.X50
 
 export class SwiishServer extends Server {
   private gatewayAddr: string;
+  private org: string;
+  private domain: string;
   private networkId: string;
   private authToken?: string;
   private scheme: string;
@@ -232,7 +244,9 @@ export class SwiishServer extends Server {
   constructor(appServerOrHandler: any, config: SwiishServerConfig = {}) {
     super();
     this.gatewayAddr = (config.gatewayAddr || process.env.SWIISH_GATEWAY || '').trim();
-    this.networkId = (config.networkId || process.env.SWIISH_NETWORK_ID || '').trim();
+    this.org = (config.org ?? process.env.SWIISH_ORG ?? '').trim();
+    this.domain = (config.domain ?? process.env.SWIISH_DOMAIN ?? '').trim();
+    this.networkId = (config.networkId || process.env.SWIISH_NETWORK_ID || this.org || '').trim();
     this.authToken = config.authToken ?? process.env.SWIISH_AUTH_TOKEN;
     this.scheme = (config.scheme || process.env.SWIISH_SCHEME || 'http').trim() || 'http';
     this.name = (config.name ?? process.env.SWIISH_PORTAL_NAME ?? '').trim();
@@ -242,15 +256,20 @@ export class SwiishServer extends Server {
       config.insecureSkipVerify !== undefined
         ? Boolean(config.insecureSkipVerify)
         : parseEnvBool(process.env.SWIISH_INSECURE_SKIP_VERIFY);
-    this.tls = config.tls;
+    this.tls = config.tls ? { ...config.tls } : undefined;
     if (this.tls === undefined) {
       const envTlsEnabled = parseEnvBool(process.env.SWIISH_PORTAL_TLS_ENABLED);
-      const envSni = (process.env.SWIISH_PORTAL_SNI || '').trim();
+      const envSni = (process.env.SWIISH_PORTAL_SNI || '').trim() || resolveDomainSni(this.name, this.domain);
       if (envTlsEnabled || envSni) {
         this.tls = {
           enabled: envTlsEnabled,
           sni: envSni || undefined,
         };
+      }
+    } else if (!this.tls.sni?.trim()) {
+      const derived = resolveDomainSni(this.name, this.domain);
+      if (derived) {
+        this.tls.sni = derived;
       }
     }
     this.oidc = config.oidc;

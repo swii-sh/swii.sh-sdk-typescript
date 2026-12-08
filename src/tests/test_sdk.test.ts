@@ -301,3 +301,48 @@ test('getRequestProof, getRequestIdentity, identityMiddleware, and normalizeProo
   assert.strictEqual(fakeReq.swiish.email, 'alice@example.com');
   assert.strictEqual(fakeReq.user.userId, 'alice');
 });
+
+test('multitenant org and domain config defaults', () => {
+  const prevNet = process.env.SWIISH_NETWORK_ID;
+  const prevOrg = process.env.SWIISH_ORG;
+  const prevDomain = process.env.SWIISH_DOMAIN;
+  const prevName = process.env.SWIISH_PORTAL_NAME;
+  const prevSni = process.env.SWIISH_PORTAL_SNI;
+
+  try {
+    delete process.env.SWIISH_NETWORK_ID;
+    delete process.env.SWIISH_PORTAL_SNI;
+    process.env.SWIISH_ORG = 'acme';
+    process.env.SWIISH_DOMAIN = 'acme.com';
+    process.env.SWIISH_PORTAL_NAME = 'api';
+
+    const srv: any = new SwiishServer((_req: any, _res: any) => {});
+    assert.strictEqual(srv.org, 'acme');
+    assert.strictEqual(srv.networkId, 'acme');
+    assert.strictEqual(srv.domain, 'acme.com');
+    assert.strictEqual(srv.tls?.sni, 'api.acme.com');
+
+    const withExplicitSni: any = new SwiishServer((_req: any, _res: any) => {}, {
+      org: 'beta',
+      domain: 'beta.io',
+      name: 'api',
+      tls: { enabled: true, sni: 'custom.beta.io' },
+    });
+    assert.strictEqual(withExplicitSni.networkId, 'beta');
+    assert.strictEqual(withExplicitSni.tls?.sni, 'custom.beta.io');
+
+    const qualified: any = new SwiishServer((_req: any, _res: any) => {}, {
+      org: 'acme',
+      domain: '.ACME.com',
+      name: 'api.acme.com',
+    });
+    assert.strictEqual(qualified.tls?.sni, 'api.acme.com');
+  } finally {
+    if (prevNet === undefined) delete process.env.SWIISH_NETWORK_ID; else process.env.SWIISH_NETWORK_ID = prevNet;
+    if (prevOrg === undefined) delete process.env.SWIISH_ORG; else process.env.SWIISH_ORG = prevOrg;
+    if (prevDomain === undefined) delete process.env.SWIISH_DOMAIN; else process.env.SWIISH_DOMAIN = prevDomain;
+    if (prevName === undefined) delete process.env.SWIISH_PORTAL_NAME; else process.env.SWIISH_PORTAL_NAME = prevName;
+    if (prevSni === undefined) delete process.env.SWIISH_PORTAL_SNI; else process.env.SWIISH_PORTAL_SNI = prevSni;
+  }
+});
+
