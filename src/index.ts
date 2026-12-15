@@ -15,7 +15,15 @@ import {
   verifyProofAsymmetric,
 } from './proof.js';
 
-export type { ClientIdentity, HopSignature, StreamAuthorizationProof };
+import {
+  TokenProvider,
+  OidcTokenProvider,
+  TokenResolver,
+  resolveTokenUrl,
+} from './token.js';
+
+export type { ClientIdentity, HopSignature, StreamAuthorizationProof, TokenProvider, OidcTokenProvider };
+export { TokenResolver, resolveTokenUrl };
 
 const isDebug = () => process.env.SWIISH_DEBUG === '1';
 
@@ -173,6 +181,12 @@ export interface SwiishServerConfig {
   domain?: string;
   networkId?: string;
   authToken?: string;
+  appKey?: string;
+  oidcToken?: string;
+  oidcTokenFile?: string;
+  tokenUrl?: string;
+  tokenProvider?: TokenProvider;
+  oidcTokenProvider?: OidcTokenProvider;
   scheme?: string;
   name?: string;
   ca?: string;
@@ -229,6 +243,8 @@ export class SwiishServer extends Server {
   private domain: string;
   private networkId: string;
   private authToken?: string;
+  private activeSessionToken?: string;
+  private tokenResolver: TokenResolver;
   private scheme: string;
   private name: string;
   private ca?: string;
@@ -280,6 +296,21 @@ export class SwiishServer extends Server {
       this.caCerts = loaded.certs;
     }
 
+    this.tokenResolver = new TokenResolver({
+      gatewayAddr: this.gatewayAddr,
+      org: this.org,
+      networkId: this.networkId,
+      authToken: this.authToken,
+      appKey: config.appKey ?? process.env.SWIISH_APP_KEY,
+      oidcToken: config.oidcToken ?? process.env.SWIISH_OIDC_TOKEN,
+      oidcTokenFile: config.oidcTokenFile ?? process.env.SWIISH_OIDC_TOKEN_FILE,
+      tokenUrl: config.tokenUrl ?? process.env.SWIISH_TOKEN_URL,
+      tokenProvider: config.tokenProvider,
+      oidcTokenProvider: config.oidcTokenProvider,
+      caPem: this.caPem,
+      insecureSkipVerify: this.insecureSkipVerify,
+    });
+
     // Accept either an http.Server or a request handler function (e.g. an Express app).
     const appServer =
       typeof appServerOrHandler === 'function'
@@ -322,6 +353,9 @@ export class SwiishServer extends Server {
     const host = parts[0];
     const port = parseInt(parts[1]);
 
+    const sessionToken = await this.tokenResolver.resolveToken();
+    this.activeSessionToken = sessionToken || undefined;
+
     // Instantiate QUIC Client using js-quic factory
     this.client = await QUICClient.createQUICClient({
       host,
@@ -349,7 +383,7 @@ export class SwiishServer extends Server {
     connection.addEventListener('EventQUICConnectionStream', async (event: any) => {
       const quicStream = event.detail;
       try {
-        await this.handleIncomingStream(quicStream);
+        await this.handleIncomingStream(quicStream, sessionToken);
       } catch (err: any) {
         if (isDebug()) console.error('ERROR handling incoming stream:', err?.message, err?.stack);
         try { quicStream.destroy(); } catch (e) {}
@@ -369,7 +403,7 @@ export class SwiishServer extends Server {
     // Write Hello message
     const helloPayload = helloType.create({
       networkId: this.networkId,
-      token: this.authToken ? { value: this.authToken } : undefined
+      token: sessionToken ? { value: sessionToken } : undefined
     });
     const helloMsg = messageType.create({
       hello: helloPayload
@@ -409,8 +443,9 @@ export class SwiishServer extends Server {
     await frameWriter.writeFrame({}, serializedSub);
   }
 
-  private async handleIncomingStream(quicStream: any) {
+  private async handleIncomingStream(quicStream: any, sessionToken?: string) {
     const reader = quicStream.readable.getReader();
+    const effectiveToken = sessionToken ?? this.activeSessionToken ?? this.authToken;
     
     // Read first 4 bytes (len prefix)
     const [lenBuf, remaining] = await readExactly(reader, 4);
@@ -447,8 +482,8 @@ export class SwiishServer extends Server {
       if (hasCert) {
         verified = Boolean(this.caCerts && this.caCerts.length > 0) &&
           verifyProofAsymmetric(proof, this.caCerts!, proofType);
-      } else if (this.authToken) {
-        verified = verifyProofHMAC(proof, Buffer.from(this.authToken, 'utf-8'), proofType);
+      } else if (effectiveToken) {
+        verified = verifyProofHMAC(proof, Buffer.from(effectiveToken, 'utf-8'), proofType);
       } else {
         verified = false;
       }
@@ -460,7 +495,7 @@ export class SwiishServer extends Server {
       verifiedProof = normalizeProof(proof);
       portalId = verifiedProof.targetPortal;
     } else {
-      if ((this.caCerts && this.caCerts.length > 0) || this.authToken) {
+      if ((this.caCerts && this.caCerts.length > 0) || effectiveToken) {
         throw new Error('Rejected unauthenticated legacy stream');
       }
       // Legacy header (10 bytes total)
