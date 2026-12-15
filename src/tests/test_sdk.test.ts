@@ -346,3 +346,76 @@ test('multitenant org and domain config defaults', () => {
   }
 });
 
+test('TokenResolver exchanges swk1. AppKey and auto-rotated OIDC JWT file', async () => {
+  const { TokenResolver, resolveTokenUrl } = await import('../index.js');
+
+  const prevTokUrl = process.env.SWIISH_TOKEN_URL;
+  const prevConsole = process.env.SWIISH_CONSOLE_URL;
+  delete process.env.SWIISH_TOKEN_URL;
+  delete process.env.SWIISH_CONSOLE_URL;
+  try {
+    assert.strictEqual(resolveTokenUrl(undefined, 'edge.swii.sh:5858'), 'https://console.swii.sh/auth/token');
+    assert.strictEqual(resolveTokenUrl(undefined, 'edge.acme.io:5858'), 'https://console.acme.io/auth/token');
+  } finally {
+    if (prevTokUrl !== undefined) process.env.SWIISH_TOKEN_URL = prevTokUrl;
+    if (prevConsole !== undefined) process.env.SWIISH_CONSOLE_URL = prevConsole;
+  }
+
+  let calls = 0;
+  const srv = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      calls++;
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
+      const tok = body.grant_type === 'app_key'
+        ? `swt1.app-${calls}`
+        : `swt1.oidc-${body.subject_token}`;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        access_token: tok,
+        token_type: 'Bearer',
+        expires_in: 3600,
+        expires_at: Math.floor(Date.now() / 1000) + 3600,
+      }));
+    });
+  });
+
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+  const port = (srv.address() as any).port;
+  const tokenUrl = `http://127.0.0.1:${port}/auth/token`;
+  const tmpDir = mkdtempSync(join(tmpdir(), 'swiish-ts-tok-'));
+
+  try {
+    const appResolver = new TokenResolver({
+      authToken: 'swk1.ts-demo',
+      org: 'acme',
+      tokenUrl,
+    });
+    assert.strictEqual(await appResolver.resolveToken(), 'swt1.app-1');
+    assert.strictEqual(await appResolver.resolveToken(), 'swt1.app-1');
+    assert.strictEqual(calls, 1);
+
+    appResolver.invalidate();
+    assert.strictEqual(await appResolver.resolveToken(), 'swt1.app-2');
+    assert.strictEqual(calls, 2);
+
+    const jwtPath = join(tmpDir, 'sa-token');
+    writeFileSync(jwtPath, 'jwt.v1.sig\n');
+    const oidcResolver = new TokenResolver({
+      org: 'acme',
+      oidcTokenFile: jwtPath,
+      tokenUrl,
+    });
+    assert.strictEqual(await oidcResolver.resolveToken(), 'swt1.oidc-jwt.v1.sig');
+
+    writeFileSync(jwtPath, 'jwt.v2.sig');
+    oidcResolver.invalidate();
+    assert.strictEqual(await oidcResolver.resolveToken(), 'swt1.oidc-jwt.v2.sig');
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+  }
+});
+
+
