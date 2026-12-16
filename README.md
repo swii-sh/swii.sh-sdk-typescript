@@ -1,6 +1,10 @@
 # @swiish/sdk
 
-TypeScript/Node.js SDK for `swiish`. `SwiishServer` is an in-process `net.Server` subclass: your app dials **out** to a swiish gateway over QUIC and receives public traffic as ordinary sockets, with no open inbound ports, no public IP and no proxy sidecar.
+[![npm](https://img.shields.io/npm/v/%40swiish%2Fsdk?style=flat-square&labelColor=0b0e14)](https://www.npmjs.com/package/@swiish/sdk)
+[![Website](https://img.shields.io/badge/website-swii.sh-38bdf8?style=flat-square&labelColor=0b0e14)](https://swii.sh/sdk/typescript/)
+[![Docs](https://img.shields.io/badge/docs-swii.sh%2Fdocs-34d399?style=flat-square&labelColor=0b0e14)](https://swii.sh/docs/)
+
+TypeScript/Node.js SDK for [swii.sh](https://swii.sh) (`swiish`). `SwiishServer` is an in-process `net.Server` subclass: your app dials **out** to a swiish gateway over QUIC and receives public traffic as ordinary sockets, with no open inbound ports, no public IP and no proxy sidecar. See the [TypeScript SDK guide](https://swii.sh/sdk/typescript/), [full documentation](https://swii.sh/docs/), and [tunnel comparisons](https://swii.sh/compare/).
 
 ## Installation
 

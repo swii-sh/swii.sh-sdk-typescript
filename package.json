@@ -3,19 +3,30 @@
   "version": "1.0.0",
   "description": "swiish Zero-Trust Network Access Client SDK for TypeScript/Node.js",
   "license": "MIT",
-  "homepage": "https://swii.sh",
+  "homepage": "https://swii.sh/sdk/typescript/",
+  "bugs": {
+    "url": "https://github.com/swii-sh/swii.sh-sdk-typescript/issues"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/swii-sh/swii.sh-sdk-typescript.git"
   },
   "keywords": [
     "swiish",
+    "swii.sh",
     "ztna",
     "zero-trust",
     "quic",
     "tunnel",
     "ingress",
-    "oidc"
+    "oidc",
+    "acme",
+    "tls",
+    "express",
+    "nodejs",
+    "ngrok-alternative",
+    "cloudflare-tunnel-alternative",
+    "tailscale-funnel-alternative"
   ],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
