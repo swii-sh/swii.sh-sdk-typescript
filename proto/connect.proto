@@ -29,6 +29,8 @@ message StreamAuthorizationProof {
   string target_portal = 3;
   ClientIdentity client = 4;
   repeated HopSignature hops = 5;
+  // 0 (default) = legacy unprefixed signing (v1); 2 = length-prefixed canonical signing (v2).
+  uint32 version = 6;
 }
 
 message ClientIdentity {
