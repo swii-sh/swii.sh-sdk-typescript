@@ -28,6 +28,7 @@ export interface StreamAuthorizationProof {
   targetPortal: string;
   client?: ClientIdentity;
   hops: HopSignature[];
+  version?: number;
 }
 
 export function normalizeProof(raw: any): StreamAuthorizationProof {
@@ -58,6 +59,7 @@ export function normalizeProof(raw: any): StreamAuthorizationProof {
     targetPortal: String(raw?.targetPortal ?? raw?.target_portal ?? ''),
     client,
     hops,
+    version: raw?.version !== undefined ? Number(raw.version) : 0,
   };
 }
 
@@ -172,6 +174,87 @@ export function getSignableBytes(proof: any, nodeId: string): Buffer {
   return digest;
 }
 
+export const PROOF_VERSION_V2 = 2;
+const PROOF_V2_DOMAIN = Buffer.from('swiish-proof-v2\x00', 'utf-8');
+
+function writeLenPrefixed(hash: crypto.Hash, data: Buffer): void {
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(data.length, 0);
+  hash.update(lenBuf);
+  hash.update(data);
+}
+
+export function getSignableBytesV2(proof: any, nodeId: string): Buffer {
+  const hash = crypto.createHash('sha256');
+  hash.update(PROOF_V2_DOMAIN);
+
+  const sessionId = proof.sessionId !== undefined ? proof.sessionId : proof.session_id;
+  writeLenPrefixed(hash, Buffer.from(sessionId || '', 'utf-8'));
+
+  const expiresAt = proof.expiresAt !== undefined ? proof.expiresAt : proof.expires_at;
+  const expBuf = Buffer.alloc(8);
+  let expVal = BigInt(0);
+  if (expiresAt) {
+    if (typeof expiresAt === 'object' && expiresAt.toString) {
+      expVal = BigInt(expiresAt.toString());
+    } else {
+      expVal = BigInt(expiresAt);
+    }
+  }
+  expBuf.writeBigUInt64BE(expVal, 0);
+  hash.update(expBuf);
+
+  const targetPortal = proof.targetPortal !== undefined ? proof.targetPortal : proof.target_portal;
+  writeLenPrefixed(hash, Buffer.from(targetPortal || '', 'utf-8'));
+
+  const client = proof.client;
+  if (client) {
+    hash.update(Buffer.from([0x01]));
+    const userId = client.userId !== undefined ? client.userId : client.user_id;
+    writeLenPrefixed(hash, Buffer.from(userId || '', 'utf-8'));
+    writeLenPrefixed(hash, Buffer.from(client.realm || '', 'utf-8'));
+
+    const claims = client.claims || {};
+    const keys = Object.keys(claims).sort((a, b) =>
+      Buffer.compare(Buffer.from(a, 'utf-8'), Buffer.from(b, 'utf-8'))
+    );
+    const countBuf = Buffer.alloc(4);
+    countBuf.writeUInt32BE(keys.length, 0);
+    hash.update(countBuf);
+    for (const k of keys) {
+      writeLenPrefixed(hash, Buffer.from(k, 'utf-8'));
+      writeLenPrefixed(hash, Buffer.from(claims[k] || '', 'utf-8'));
+    }
+  } else {
+    hash.update(Buffer.from([0x00]));
+  }
+
+  writeLenPrefixed(hash, Buffer.from(nodeId, 'utf-8'));
+
+  const hops = proof.hops || [];
+  const hopCountBuf = Buffer.alloc(4);
+  hopCountBuf.writeUInt32BE(hops.length, 0);
+  hash.update(hopCountBuf);
+  for (const hop of hops) {
+    const hopNodeId = hop.nodeId !== undefined ? hop.nodeId : hop.node_id;
+    writeLenPrefixed(hash, Buffer.from(hopNodeId || '', 'utf-8'));
+    writeLenPrefixed(hash, Buffer.from(hop.signature || []));
+  }
+
+  return hash.digest();
+}
+
+function signableBytesForVersion(proof: any, nodeId: string): Buffer | null {
+  const ver = Number(proof?.version || 0);
+  if (ver === 0 || ver === 1) {
+    return getSignableBytes(proof, nodeId);
+  }
+  if (ver === PROOF_VERSION_V2) {
+    return getSignableBytesV2(proof, nodeId);
+  }
+  return null;
+}
+
 export function verifyProofHMAC(proof: any, token: Buffer, proofTypeObj: protobuf.Type): boolean {
   if (isDebug()) console.log('=== verifyProofHMAC ===');
   const hops = proof?.hops;
@@ -191,7 +274,8 @@ export function verifyProofHMAC(proof: any, token: Buffer, proofTypeObj: protobu
     const subProof = proofTypeObj.toObject(proofTypeObj.create(proof));
     subProof.hops = (subProof.hops || []).slice(0, i);
 
-    const signable = getSignableBytes(subProof, hopNodeId);
+    const signable = signableBytesForVersion(subProof, hopNodeId);
+    if (!signable) return false;
     const expected = crypto.createHmac('sha256', token).update(signable).digest();
     const actual = Buffer.from(hop.signature || []);
 
@@ -259,7 +343,8 @@ export function verifyProofAsymmetric(
       const subProof = proofTypeObj.toObject(proofTypeObj.create(proof));
       subProof.hops = subProof.hops.slice(0, i);
 
-      const signable = getSignableBytes(subProof, hopNodeId);
+      const signable = signableBytesForVersion(subProof, hopNodeId);
+      if (!signable) return false;
       const keyType = hop.keyType !== undefined ? hop.keyType : hop.key_type;
       const isEd25519 = keyType === 'ed25519' || cert.publicKey.asymmetricKeyType === 'ed25519';
 
