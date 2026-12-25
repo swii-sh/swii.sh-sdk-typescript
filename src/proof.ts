@@ -96,25 +96,18 @@ export async function getProofType(protoDir?: string): Promise<protobuf.Type> {
   return proofType;
 }
 
+export function verifyTargetPortal(proof: any, expectedPortal: string): boolean {
+  const targetPortal = String(proof?.targetPortal ?? proof?.target_portal ?? '');
+  if (!targetPortal) return false;
+  if (expectedPortal && targetPortal !== expectedPortal) return false;
+  return true;
+}
+
 export function getSignableBytes(proof: any, nodeId: string): Buffer {
   if (isDebug()) {
     console.log(
       '=== getSignableBytes Input proof ===',
       JSON.stringify(proof, (k, v) => (v instanceof Uint8Array || Buffer.isBuffer(v) ? Buffer.from(v).toString('hex') : v), 2)
-    );
-    console.log(
-      'getSignableBytes fields: sessionId:',
-      proof.sessionId,
-      'session_id:',
-      proof.session_id,
-      'expiresAt:',
-      proof.expiresAt,
-      'expires_at:',
-      proof.expires_at,
-      'targetPortal:',
-      proof.targetPortal,
-      'target_portal:',
-      proof.target_portal
     );
   }
 
@@ -125,7 +118,6 @@ export function getSignableBytes(proof: any, nodeId: string): Buffer {
 
   const expiresAt = proof.expiresAt !== undefined ? proof.expiresAt : proof.expires_at;
   const expBuf = Buffer.alloc(8);
-  // expiresAt might be a Long object or a string or a number
   let expVal = BigInt(0);
   if (expiresAt) {
     if (typeof expiresAt === 'object' && expiresAt.toString) {
@@ -255,10 +247,17 @@ function signableBytesForVersion(proof: any, nodeId: string): Buffer | null {
   return null;
 }
 
+function isProofExpired(proof: any): boolean {
+  const expRaw = proof?.expiresAt !== undefined ? proof.expiresAt : proof?.expires_at;
+  const expiresAt = expRaw ? Number(typeof expRaw === 'object' && expRaw.toString ? expRaw.toString() : expRaw) : 0;
+  return !Number.isFinite(expiresAt) || expiresAt <= 0 || Math.floor(Date.now() / 1000) > expiresAt;
+}
+
 export function verifyProofHMAC(proof: any, token: Buffer, proofTypeObj: protobuf.Type): boolean {
   if (isDebug()) console.log('=== verifyProofHMAC ===');
+  if (isProofExpired(proof)) return false;
   const hops = proof?.hops;
-  if (!hops || hops.length === 0) return false;
+  if (!hops || hops.length === 0 || !token || token.length === 0) return false;
 
   for (let i = 0; i < hops.length; i++) {
     const hop = hops[i];
@@ -279,12 +278,6 @@ export function verifyProofHMAC(proof: any, token: Buffer, proofTypeObj: protobu
     const expected = crypto.createHmac('sha256', token).update(signable).digest();
     const actual = Buffer.from(hop.signature || []);
 
-    if (isDebug()) {
-      console.log(`Hop ${i} signature verification:
-  actual:   ${actual.toString('hex')}
-  expected: ${expected.toString('hex')}`);
-    }
-
     if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) {
       if (isDebug()) console.log(`Hop ${i} signature verification FAILED`);
       return false;
@@ -299,6 +292,7 @@ export function verifyProofAsymmetric(
   caCerts: crypto.X509Certificate[],
   proofTypeObj: protobuf.Type
 ): boolean {
+  if (isProofExpired(proof)) return false;
   if (!proof.hops || proof.hops.length === 0) return false;
   if (!caCerts || caCerts.length === 0) return false;
 
@@ -306,12 +300,19 @@ export function verifyProofAsymmetric(
 
   for (let i = 0; i < proof.hops.length; i++) {
     const hop = proof.hops[i];
+    const keyType = hop.keyType !== undefined ? hop.keyType : hop.key_type;
+    if (keyType !== 'asymmetric' && keyType !== 'ed25519') {
+      return false;
+    }
     if (!hop.cert) {
       return false;
     }
 
     try {
       const cert = new crypto.X509Certificate(Buffer.from(hop.cert));
+      if (cert.ca) {
+        return false;
+      }
       const notBefore = Date.parse(cert.validFrom);
       const notAfter = Date.parse(cert.validTo);
       if (Number.isNaN(notBefore) || Number.isNaN(notAfter) || nowMs < notBefore || nowMs > notAfter) {
@@ -320,7 +321,7 @@ export function verifyProofAsymmetric(
 
       const hopNodeId = hop.nodeId !== undefined ? hop.nodeId : hop.node_id;
       const cnPart = cert.subject
-        .split(/[\r\n,]+/)
+        .split(/\r?\n/)
         .map((part) => part.trim())
         .find((part) => part.startsWith('CN='));
       if (!cnPart || cnPart.slice(3) !== hopNodeId) {
@@ -331,7 +332,13 @@ export function verifyProofAsymmetric(
       for (const ca of caCerts) {
         const caNotBefore = Date.parse(ca.validFrom);
         const caNotAfter = Date.parse(ca.validTo);
-        if (nowMs >= caNotBefore && nowMs <= caNotAfter && cert.verify(ca.publicKey)) {
+        if (
+          ca.ca &&
+          nowMs >= caNotBefore &&
+          nowMs <= caNotAfter &&
+          cert.checkIssued(ca) &&
+          cert.verify(ca.publicKey)
+        ) {
           verifiedCA = true;
           break;
         }
@@ -340,14 +347,16 @@ export function verifyProofAsymmetric(
         return false;
       }
 
+      const isEd25519 = cert.publicKey.asymmetricKeyType === 'ed25519';
+      if ((isEd25519 && keyType !== 'ed25519') || (!isEd25519 && keyType !== 'asymmetric')) {
+        return false;
+      }
+
       const subProof = proofTypeObj.toObject(proofTypeObj.create(proof));
       subProof.hops = subProof.hops.slice(0, i);
 
       const signable = signableBytesForVersion(subProof, hopNodeId);
       if (!signable) return false;
-      const keyType = hop.keyType !== undefined ? hop.keyType : hop.key_type;
-      const isEd25519 = keyType === 'ed25519' || cert.publicKey.asymmetricKeyType === 'ed25519';
-
       const verified = isEd25519
         ? crypto.verify(
             null,

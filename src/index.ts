@@ -13,6 +13,7 @@ import {
   normalizeProof,
   verifyProofHMAC,
   verifyProofAsymmetric,
+  verifyTargetPortal,
 } from './proof.js';
 
 import {
@@ -37,6 +38,9 @@ export class SwiishSocket extends Duplex {
   private writer: WritableStreamDefaultWriter<Uint8Array>;
   private quicStream: any;
   private isSocketClosed = false;
+  private idleTimeoutMs = 0;
+  private idleTimer?: ReturnType<typeof setTimeout>;
+  private readResume?: () => void;
 
   constructor(
     quicStream: any,
@@ -71,8 +75,25 @@ export class SwiishSocket extends Duplex {
     this.startReadLoop();
   }
 
+  private resetIdleTimer(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
+    if (this.idleTimeoutMs > 0 && !this.isSocketClosed) {
+      this.idleTimer = setTimeout(() => {
+        this.emit('timeout');
+      }, this.idleTimeoutMs);
+      if (typeof (this.idleTimer as any).unref === 'function') {
+        (this.idleTimer as any).unref();
+      }
+    }
+  }
+
   public setTimeout(timeout: number, callback?: () => void): this {
     if (callback) this.once('timeout', callback);
+    this.idleTimeoutMs = timeout > 0 ? timeout : 0;
+    this.resetIdleTimer();
     return this;
   }
   public setNoDelay(noDelay?: boolean): this { return this; }
@@ -90,11 +111,14 @@ export class SwiishSocket extends Duplex {
           break;
         }
         if (value && value.length > 0) {
+          this.resetIdleTimer();
           if (isDebug()) {
             console.log(`[SwiishSocket] read ${value.length} bytes: ${Buffer.from(value).toString('utf-8')}`);
           }
           if (!this.push(value)) {
-            // backpressure handled by stream reader await
+            await new Promise<void>((resolve) => {
+              this.readResume = resolve;
+            });
           }
         }
       }
@@ -105,11 +129,16 @@ export class SwiishSocket extends Duplex {
   }
 
   _read(size: number) {
-    // driven by startReadLoop
+    if (this.readResume) {
+      const resolve = this.readResume;
+      this.readResume = undefined;
+      resolve();
+    }
   }
 
   async _write(chunk: any, encoding: string, callback: (error?: Error | null) => void) {
     try {
+      this.resetIdleTimer();
       const data = typeof chunk === 'string' ? Buffer.from(chunk, encoding as any) : chunk;
       const u8 = new Uint8Array(data);
       if (isDebug()) {
@@ -137,6 +166,15 @@ export class SwiishSocket extends Duplex {
   async _destroy(err: Error | null, callback: (error: Error | null) => void) {
     if (isDebug()) console.log('[SwiishSocket] _destroy called with err:', err?.message);
     this.isSocketClosed = true;
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
+    if (this.readResume) {
+      const resolve = this.readResume;
+      this.readResume = undefined;
+      resolve();
+    }
     try {
       this.reader.releaseLock();
       this.writer.releaseLock();
@@ -446,71 +484,61 @@ export class SwiishServer extends Server {
   private async handleIncomingStream(quicStream: any, sessionToken?: string) {
     const reader = quicStream.readable.getReader();
     const effectiveToken = sessionToken ?? this.activeSessionToken ?? this.authToken;
-    
-    // Read first 4 bytes (len prefix)
-    const [lenBuf, remaining] = await readExactly(reader, 4);
+    const deadlineMs = Date.now() + 10_000;
+    const MAX_PROOF_LEN = 65_536;
+
+    const [lenBuf, remaining] = await readExactly(reader, 4, new Uint8Array(0), deadlineMs);
     const dataView = new DataView(lenBuf.buffer, lenBuf.byteOffset, lenBuf.byteLength);
-    const firstVal = dataView.getUint32(0, false);
-    
-    let portalId = '';
-    let remainingPayload = remaining;
-    let verifiedProof: StreamAuthorizationProof | undefined;
+    const length = dataView.getUint32(0, false);
 
-    if (lenBuf[0] === 0x00) {
-      // Protobuf StreamAuthorizationProof
-      const length = firstVal;
-      const [payload, rest] = await readExactly(reader, length, remaining);
-      remainingPayload = rest;
-
-      if (payload[0] !== 0x00) {
-        throw new Error('Invalid proof magic byte');
-      }
-
-      const proofBytes = payload.subarray(1);
-      const proofType = await getProofType();
-      const proof = proofType.toObject(proofType.decode(proofBytes));
-
-      const nowSec = Math.floor(Date.now() / 1000);
-      const expiresAt = Number(proof.expiresAt || 0);
-      if (!Number.isFinite(expiresAt) || expiresAt <= 0 || nowSec > expiresAt) {
-        throw new Error('Proof has expired or invalid expiresAt');
-      }
-
-      let verified = false;
-      const hops = proof.hops || [];
-      const hasCert = hops.some((h: any) => Boolean(h && (h.cert || h.cert_der)));
-      if (hasCert) {
-        verified = Boolean(this.caCerts && this.caCerts.length > 0) &&
-          verifyProofAsymmetric(proof, this.caCerts!, proofType);
-      } else if (effectiveToken) {
-        verified = verifyProofHMAC(proof, Buffer.from(effectiveToken, 'utf-8'), proofType);
-      } else {
-        verified = false;
-      }
-
-      if (!verified) {
-        throw new Error('Proof signature verification failed');
-      }
-
-      verifiedProof = normalizeProof(proof);
-      portalId = verifiedProof.targetPortal;
-    } else {
-      if ((this.caCerts && this.caCerts.length > 0) || effectiveToken) {
-        throw new Error('Rejected unauthenticated legacy stream');
-      }
-      // Legacy header (10 bytes total)
-      const [restHeader, rest] = await readExactly(reader, 6, remaining);
-      remainingPayload = rest;
-
-      const header = new Uint8Array(10);
-      header.set(lenBuf);
-      header.set(restHeader, 4);
-      portalId = Buffer.from(header).toString('utf-8').trim();
+    if (lenBuf[0] !== 0x00) {
+      throw new Error('Rejected unauthenticated legacy stream');
     }
+    if (length === 0 || length > MAX_PROOF_LEN) {
+      throw new Error(`Invalid stream proof length: ${length}`);
+    }
+
+    const [payload, remainingPayload] = await readExactly(reader, length, remaining, deadlineMs);
+    if (payload[0] !== 0x00) {
+      throw new Error('Invalid proof magic byte');
+    }
+
+    const proofBytes = payload.subarray(1);
+    const proofType = await getProofType();
+    const proof = proofType.toObject(proofType.decode(proofBytes));
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const expiresAt = Number(proof.expiresAt || 0);
+    if (!Number.isFinite(expiresAt) || expiresAt <= 0 || nowSec > expiresAt) {
+      throw new Error('Proof has expired or invalid expiresAt');
+    }
+
+    let verified = false;
+    const hops = proof.hops || [];
+    const hasCert = hops.some((h: any) => Boolean(h && (h.cert || h.cert_der)));
+    if (hasCert) {
+      verified = Boolean(this.caCerts && this.caCerts.length > 0) &&
+        verifyProofAsymmetric(proof, this.caCerts!, proofType);
+    } else if (effectiveToken) {
+      verified = verifyProofHMAC(proof, Buffer.from(effectiveToken, 'utf-8'), proofType);
+    }
+
+    if (!verified) {
+      throw new Error('Proof signature verification failed');
+    }
+
+    const expectedPortal = this.scheme && this.name ? `${this.scheme}://${this.name}` : '';
+    const expectedSni = this.scheme && this.tls?.sni ? `${this.scheme}://${this.tls.sni}` : '';
+    const portalOk = verifyTargetPortal(proof, expectedPortal) ||
+      (Boolean(expectedSni) && verifyTargetPortal(proof, expectedSni));
+    if (!portalOk) {
+      throw new Error(`Proof targetPortal mismatch: ${proof.targetPortal || proof.target_portal || ''}`);
+    }
+
+    const verifiedProof = normalizeProof(proof);
 
     reader.releaseLock();
 
-    // Instantiate and wrap connection as a standard Duplex socket
     const socket = new SwiishSocket(quicStream, remainingPayload, verifiedProof);
     this.emit('connection', socket);
   }
@@ -584,28 +612,51 @@ export function identityMiddleware() {
   };
 }
 
-// Helper to read exactly N bytes from stream reader
+// Helper to read exactly N bytes from stream reader in O(N) time with optional deadline
 async function readExactly(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   n: number,
-  initialBuf: Uint8Array = new Uint8Array(0)
+  initialBuf: Uint8Array = new Uint8Array(0),
+  deadlineMs = 0
 ): Promise<[Uint8Array, Uint8Array]> {
-  let buf = initialBuf;
-  while (buf.length < n) {
-    const { value, done } = await reader.read();
-    if (done) {
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  if (initialBuf.length > 0) {
+    chunks.push(initialBuf);
+    total += initialBuf.length;
+  }
+  while (total < n) {
+    const readPromise = reader.read();
+    let res: ReadableStreamReadResult<Uint8Array>;
+    if (deadlineMs > 0) {
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs <= 0) {
+        throw new Error('Timed out reading stream proof header');
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        res = await Promise.race([
+          readPromise,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('Timed out reading stream proof header')), remainingMs);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    } else {
+      res = await readPromise;
+    }
+    if (res.done) {
       throw new Error('Connection closed prematurely');
     }
-    if (value) {
-      const newBuf = new Uint8Array(buf.length + value.length);
-      newBuf.set(buf);
-      newBuf.set(value, buf.length);
-      buf = newBuf;
+    if (res.value && res.value.length > 0) {
+      chunks.push(res.value);
+      total += res.value.length;
     }
   }
-  const result = buf.subarray(0, n);
-  const remaining = buf.subarray(n);
-  return [result, remaining];
+  const combined = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)));
+  return [combined.subarray(0, n), combined.subarray(n)];
 }
 
 // Backward compatible start_server helper

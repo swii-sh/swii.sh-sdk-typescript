@@ -418,4 +418,109 @@ test('TokenResolver exchanges swk1. AppKey and auto-rotated OIDC JWT file', asyn
   }
 });
 
+test('v2 proof digest vector, verification rejections, and token URL check', async () => {
+  const { createHmac, sign: cryptoSign } = await import('node:crypto');
+  const {
+    PROOF_VERSION_V2,
+    getProofType,
+    getSignableBytesV2,
+    verifyProofHMAC,
+    verifyProofAsymmetric,
+    verifyTargetPortal,
+  } = await import('../proof.js');
+  const { TokenResolver } = await import('../index.js');
+
+  const proofType = await getProofType();
+
+  // Shared cross-language v2 proof digest vector
+  const vectorProof = {
+    version: PROOF_VERSION_V2,
+    sessionId: 'sess-vector-1',
+    expiresAt: 1893456000,
+    targetPortal: 'http://app.acme.swii.sh',
+    client: {
+      userId: 'alice',
+      realm: 'acme',
+      claims: { email: 'alice@example.com', role: 'admin' },
+    },
+    hops: [
+      {
+        nodeId: 'gw-1',
+        keyType: 'hmac-sha256',
+        signature: new Uint8Array([0x01, 0x02, 0x03, 0x04]),
+      },
+    ],
+  };
+  assert.strictEqual(
+    getSignableBytesV2(vectorProof, 'relay-2').toString('hex'),
+    '81d51e377e2e1f9f701ce5e45e883a51ebb072f40f66f2b4ef4118c3fd2d49d6'
+  );
+
+  // HMAC v2 pass, unsupported version reject, invalid keyType reject, expired reject, target portal binding
+  const token = Buffer.from('ts-secret', 'utf-8');
+  const hmacBase = {
+    version: PROOF_VERSION_V2,
+    sessionId: 's-1',
+    expiresAt: Math.floor(Date.now() / 1000) + 300,
+    targetPortal: 'http://app',
+    hops: [] as any[],
+  };
+  const hmacSig = createHmac('sha256', token).update(getSignableBytesV2(hmacBase, 'gw-1')).digest();
+  const validHmac = { ...hmacBase, hops: [{ nodeId: 'gw-1', keyType: 'hmac-sha256', signature: hmacSig }] };
+  assert.strictEqual(verifyProofHMAC(validHmac, token, proofType), true);
+  assert.strictEqual(verifyProofHMAC({ ...validHmac, version: 99 }, token, proofType), false);
+  assert.strictEqual(verifyProofHMAC({ ...hmacBase, hops: [{ nodeId: 'gw-1', keyType: 'hmac-sha256-v2', signature: hmacSig }] }, token, proofType), false);
+  assert.strictEqual(verifyProofHMAC({ ...validHmac, expiresAt: 1 }, token, proofType), false);
+  assert.strictEqual(verifyTargetPortal(validHmac, 'http://app'), true);
+  assert.strictEqual(verifyTargetPortal(validHmac, 'http://other'), false);
+  assert.strictEqual(verifyTargetPortal({ ...validHmac, targetPortal: '' }, 'http://app'), false);
+
+  // Asymmetric v2: CA leaf, unsupported version, and invalid keyType must be rejected
+  const tmpDir = mkdtempSync(join(tmpdir(), 'swiish-ts-proof-'));
+  try {
+    const caKey = join(tmpDir, 'ca.key');
+    const caPem = join(tmpDir, 'ca.pem');
+    const caDer = join(tmpDir, 'ca.der');
+    const leafKey = join(tmpDir, 'leaf.key');
+    const leafCsr = join(tmpDir, 'leaf.csr');
+    const leafExt = join(tmpDir, 'leaf.ext');
+    const leafPem = join(tmpDir, 'leaf.pem');
+    const leafDer = join(tmpDir, 'leaf.der');
+    execSync(`openssl ecparam -name prime256v1 -genkey -noout -out ${caKey}`);
+    execSync(`openssl req -x509 -new -key ${caKey} -out ${caPem} -days 1 -subj "/CN=test-ca" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"`);
+    execSync(`openssl x509 -in ${caPem} -outform DER -out ${caDer}`);
+    execSync(`openssl ecparam -name prime256v1 -genkey -noout -out ${leafKey}`);
+    execSync(`openssl req -new -key ${leafKey} -out ${leafCsr} -subj "/CN=gw-1"`);
+    writeFileSync(leafExt, 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n');
+    execSync(`openssl x509 -req -in ${leafCsr} -CA ${caPem} -CAkey ${caKey} -CAcreateserial -out ${leafPem} -days 1 -extfile ${leafExt}`);
+    execSync(`openssl x509 -in ${leafPem} -outform DER -out ${leafDer}`);
+
+    const { readFileSync } = await import('node:fs');
+    const caCert = new X509Certificate(readFileSync(caPem));
+    const leafKeyPem = readFileSync(leafKey, 'utf-8');
+    const sig = cryptoSign('sha256', getSignableBytesV2(hmacBase, 'gw-1'), leafKeyPem);
+
+    const validAsym = {
+      ...hmacBase,
+      hops: [{ nodeId: 'gw-1', keyType: 'asymmetric', signature: sig, cert: readFileSync(leafDer) }],
+    };
+    assert.strictEqual(verifyProofAsymmetric(validAsym, [caCert], proofType), true);
+    assert.strictEqual(verifyProofAsymmetric({ ...validAsym, version: 99 }, [caCert], proofType), false);
+    assert.strictEqual(verifyProofAsymmetric({ ...validAsym, hops: [{ ...validAsym.hops[0], keyType: 'asymmetric-v2' }] }, [caCert], proofType), false);
+    assert.strictEqual(verifyProofAsymmetric({ ...validAsym, hops: [{ ...validAsym.hops[0], nodeId: 'other' }] }, [caCert], proofType), false);
+    assert.strictEqual(verifyProofAsymmetric({ ...validAsym, hops: [{ ...validAsym.hops[0], nodeId: 'test-ca', cert: readFileSync(caDer) }] }, [caCert], proofType), false);
+    assert.strictEqual(verifyProofAsymmetric({ ...validAsym, expiresAt: 1 }, [caCert], proofType), false);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // TokenResolver rejects non-HTTPS non-loopback console URL
+  const insecureResolver = new TokenResolver({
+    authToken: 'swk1.dummy',
+    tokenUrl: 'http://console.example.com/auth/token',
+  });
+  await assert.rejects(() => insecureResolver.resolveToken());
+});
+
+
 

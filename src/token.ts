@@ -186,6 +186,16 @@ export class TokenResolver {
   private postJson(rawUrl: string, payload: Record<string, string>): Promise<TokenExchangeResponse> {
     return new Promise((resolve, reject) => {
       const target = new URL(rawUrl);
+      const hostname = target.hostname.toLowerCase();
+      const isLoopback = hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname === '[::1]';
+      if (target.username || target.password) {
+        reject(new Error(`token exchange URL must not contain credentials: ${rawUrl}`));
+        return;
+      }
+      if (target.protocol !== 'https:' && !(target.protocol === 'http:' && isLoopback)) {
+        reject(new Error(`insecure or unsupported token exchange URL scheme: ${rawUrl}`));
+        return;
+      }
       const body = JSON.stringify(payload);
       const isHttps = target.protocol === 'https:';
       const mod = isHttps ? https : http;
@@ -208,10 +218,22 @@ export class TokenResolver {
         }
       }
 
+      const maxBytes = 64 * 1024;
       const req = mod.request(reqOpts, (res) => {
         const chunks: Buffer[] = [];
-        res.on('data', (c: Buffer) => chunks.push(c));
+        let total = 0;
+        let overflowed = false;
+        res.on('data', (c: Buffer) => {
+          total += c.length;
+          if (total > maxBytes) {
+            overflowed = true;
+            req.destroy(new Error(`swiish token exchange at ${rawUrl} exceeded ${maxBytes} bytes`));
+            return;
+          }
+          chunks.push(c);
+        });
         res.on('end', () => {
+          if (overflowed) return;
           const text = Buffer.concat(chunks).toString('utf-8');
           if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
             reject(new Error(`swiish token exchange at ${rawUrl} returned HTTP ${res.statusCode}: ${text.trim()}`));
